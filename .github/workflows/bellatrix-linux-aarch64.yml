@@ -1,0 +1,56 @@
+name: Bellatrix Linux aarch64
+
+# Builds the same installer tarball as the upstream Linux job, but for ARM64
+# Linux (aarch64), which the upstream release workflow does not produce.
+# Run it manually from the Actions tab; the tarball is the workflow artifact.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev
+
+      - name: Build
+        env:
+          YTM_VERSION: ${{ vars.YTM_VERSION }}
+        run: cargo build --release --locked
+
+      # OpenSSL is built in (as in the upstream Linux job): a system
+      # libssl.so.3 it needed would not be wanted on the target system.
+      - name: Check it doesn't link the system's OpenSSL
+        run: |
+          needed=$(readelf -d target/release/bitchord)
+          ! grep -E 'NEEDED.*lib(ssl|crypto)' <<< "$needed"
+
+      - name: Build the tarball
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          dir="bitchord-$version-linux-aarch64"
+          mkdir -p "out/$dir"
+          cp target/release/bitchord linux/install.sh linux/bitchord.desktop README.md LICENSE linux/LICENSE-openssl.txt "out/$dir/"
+          cp assets/icon/icon.png "out/$dir/bitchord.png"
+          chmod 755 "out/$dir/bitchord" "out/$dir/install.sh"
+          tar -czf "out/$dir.tar.gz" -C out "$dir"
+          ls -lh "out/$dir.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bitchord-linux-aarch64
+          path: out/bitchord-*-linux-aarch64.tar.gz
+          if-no-files-found: error
