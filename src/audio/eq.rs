@@ -596,7 +596,7 @@ fn design_curve(i: usize, db: f32, rate: f64) -> Coefs {
     let a = 10f64.powf(db as f64 / 40.0);
     let w0 = 2.0 * PI * f / rate;
     let (sin, cos) = w0.sin_cos();
-    let q = 4.0;
+    let q: f64 = 4.0;
     let alpha = sin * ((2.0 * q).recip().asinh() * w0 / sin).sinh();
     let a0 = 1.0 + alpha / a;
     Coefs { b0: (1.0 + alpha * a) / a0, b1: -2.0 * cos / a0, b2: (1.0 - alpha * a) / a0, a1: -2.0 * cos / a0, a2: (1.0 - alpha / a) / a0 }
@@ -641,7 +641,7 @@ impl CurveParams {
 /// way the slider equalizer does. Inactive (no curve, or switched off) it
 /// hands samples through untouched.
 pub struct CurveEq {
-    params: Arc<CurveParams>,
+    params: std::sync::Arc<CurveParams>,
     rate: f64,
     block: u32,
     seen: u32,
@@ -657,7 +657,7 @@ pub struct CurveEq {
 }
 
 impl CurveEq {
-    pub fn new(params: Arc<CurveParams>, rate: u32, channels: u16) -> Self {
+    pub fn new(params: std::sync::Arc<CurveParams>, rate: u32, channels: u16) -> Self {
         let (on, target, pre, seen) = params.read();
         let mut eq = Self {
             params,
