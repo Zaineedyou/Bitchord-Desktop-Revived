@@ -1577,20 +1577,46 @@ impl Output {
         self.close();
         self.device = None;
         status.remote_gone();
-        let report = self.reporter(tx);
         let Some(device) = target(card(&self.destination)) else {
             return false;
         };
         let id = device.id().map(|i| i.to_string()).ok();
-        let on_error = move |e: rodio::cpal::StreamError| {
-            log::warn!("audio: output device error: {e}");
-            report();
+        // The largest buffer the device accepts: a single big request is
+        // all-or-nothing, and one the device refuses (or ignores) lands on
+        // rodio's ~50 ms default, which underruns under load. Try the
+        // sizes down, taking the first that sticks as a fixed buffer;
+        // only then fall back to any supported configuration.
+        let sized = {
+            let open = |frames: u32| -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
+                let report = self.reporter(tx.clone());
+                let on_error = move |e: rodio::cpal::StreamError| {
+                    log::warn!("audio: output device error: {e}");
+                    report();
+                };
+                DeviceSinkBuilder::from_device(device.clone())?
+                    .with_error_callback(on_error)
+                    .with_buffer_size(rodio::cpal::BufferSize::Fixed(frames))
+                    .open_stream()
+            };
+            [8192, 4096, 2048]
+                .into_iter()
+                .find_map(|frames| open(frames).ok().filter(|s| matches!(s.config().buffer_size(), rodio::cpal::BufferSize::Fixed(_))))
         };
-        let sink = match DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()) {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("audio: couldn't open the output device: {e}");
-                return false;
+        let sink = match sized {
+            Some(s) => s,
+            None => {
+                let report = self.reporter(tx);
+                let on_error = move |e: rodio::cpal::StreamError| {
+                    log::warn!("audio: output device error: {e}");
+                    report();
+                };
+                match DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::warn!("audio: couldn't open the output device: {e}");
+                        return false;
+                    }
+                }
             }
         };
         // A stream that failed on its own hands the mixer back as its thread exits,
@@ -1608,7 +1634,7 @@ impl Output {
             rodio::cpal::BufferSize::Default => 0,
         };
         status.latency_ms.store((buffer_ms + 10) as u32 + limiter::LOOKAHEAD_MS, Ordering::Relaxed);
-        log::info!("audio: output device {:?} at {} Hz", id, rate);
+        log::info!("audio: output device {:?} at {} Hz ({} ms buffer)", id, rate, buffer_ms);
         self.sink = Some(sink);
         self.device = id;
         true
