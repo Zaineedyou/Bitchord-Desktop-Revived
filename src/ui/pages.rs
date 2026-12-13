@@ -60,6 +60,13 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     let page = app.page.clone();
     // Each page (each album, each search) keeps its own scroll position.
     let mut area = egui::ScrollArea::vertical().id_salt(("page", &page)).auto_shrink(false);
+    // Phone mode (row_drag::touch_scroll_env): the finger arrives without
+    // touch events, so the default touch-only drag-to-scroll never engages
+    // and only the scrollbar would scroll. Force it; a mouse is unaffected
+    // because no wrapper sets the env there.
+    if row_drag::touch_scroll_env() {
+        area = area.scroll_source(egui::ScrollSource { drag: egui::DragScroll::Always, ..Default::default() });
+    }
     // At the window's right edge: clear of where it resizes the window.
     ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
     // And below the window buttons at the top right, which its strip would cross.

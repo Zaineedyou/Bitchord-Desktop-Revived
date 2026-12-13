@@ -71,11 +71,30 @@ impl Rows {
     }
 }
 
+/// Set by the phone launcher's wrapper, where a finger arrives as a plain
+/// pointer without touch events: egui sees a mouse, so neither the touch
+/// check in [`grip`] nor drag-to-scroll's touch default ever engages, and
+/// a finger drag that starts on a row is claimed here instead of scrolling.
+pub fn touch_scroll_env() -> bool {
+    static TOUCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TOUCH.get_or_init(|| std::env::var_os("BITCHORD_TOUCH_SCROLL").is_some())
+}
+
+/// Whether this pointer is a finger right now, by touch events or the
+/// phone wrapper's env above.
+fn touch_pointer(ui: &Ui) -> bool {
+    touch_scroll_env()
+        || ui.input(|input| {
+            input.any_touches()
+                || input.events.iter().any(|event| matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Start | egui::TouchPhase::Move, .. }))
+        })
+}
+
 /// Lets row `i` of `list` be picked up. Call just before building the row: its buttons
 /// stay on top and clicks still reach them; only a real drag lands here. Touch is left
 /// alone, where dragging scrolls.
 pub fn grip(ui: &mut Ui, drag: &mut Option<RowDrag>, list: Id, i: usize, t: &Track) {
-    if !ui.input(|input| input.any_touches()) {
+    if !touch_pointer(ui) {
         let rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ROW_H));
         // A drag some other list left behind gives way.
         let grip = ui.interact(rect, list.with(("grip", i)), Sense::DRAG);
