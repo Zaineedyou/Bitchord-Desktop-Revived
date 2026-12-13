@@ -65,7 +65,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     // and only the scrollbar would scroll. Force it; a mouse is unaffected
     // because no wrapper sets the env there.
     if row_drag::touch_scroll_env() {
-        area = area.scroll_source(egui::ScrollSource { drag: egui::DragScroll::Always, ..Default::default() });
+        area = area.scroll_source(egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Always, ..Default::default() });
     }
     // At the window's right edge: clear of where it resizes the window.
     ui.spacing_mut().scroll.bar_outer_margin += super::titlebar::edge_inset();
