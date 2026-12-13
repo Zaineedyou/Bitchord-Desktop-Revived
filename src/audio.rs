@@ -1586,12 +1586,7 @@ impl Output {
             log::warn!("audio: output device error: {e}");
             report();
         };
-        // A generous buffer: the device default (~50 ms) underruns on loaded
-        // or throttled machines, which reads as a dropout every second or
-        // so. 8192 frames (~170 ms) costs a little pause/seek latency --
-        // already accounted in `latency_ms` below -- and buys silence.
-        let buffer = rodio::cpal::BufferSize::Fixed(8192);
-        let sink = match DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).with_buffer_size(buffer).open_sink_or_fallback()) {
+        let sink = match DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()) {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("audio: couldn't open the output device: {e}");
