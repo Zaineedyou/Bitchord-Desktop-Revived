@@ -28,6 +28,9 @@ jobs:
       - name: Build
         env:
           YTM_VERSION: ${{ vars.YTM_VERSION }}
+          # Discord Rich Presence application ID, compiled in like upstream
+          # does it; empty (the var unset) keeps the card off, as before.
+          YTM_DISCORD_ID: ${{ vars.YTM_DISCORD_ID }}
         run: cargo build --release --locked
 
       # OpenSSL is built in (as in the upstream Linux job): a system
