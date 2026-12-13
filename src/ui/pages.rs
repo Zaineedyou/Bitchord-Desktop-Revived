@@ -2610,6 +2610,9 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
         });
         ui.add_enabled_ui(app.eq_on, |ui| {
             divider(ui);
+            // The bands rest while a measured curve is applied: both at
+            // once would shape the sound twice over.
+            ui.add_enabled_ui(app.eq_curve.is_empty(), |ui| {
             setting_row(ui, "Preset", None, |ui| {
                 let btn = dropdown_button(ui, eq::preset_name(&app.eq_gains).unwrap_or("Custom"), 180.0, "Equalizer preset");
                 let mut pick = None;
@@ -2635,6 +2638,11 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
                     app.set_eq();
                 }
             }
+            });
+            if filter_show(ui, "Equalizer response curve GraphicEQ measured arbitrary AutoEQ") {
+                divider(ui);
+                eq_curve_editor(app, ui);
+            }
             divider(ui);
             setting_row(ui, "Prevent clipping", Some("Turn everything down by as much as the bands boost, so loud songs are less likely to crackle."), |ui| {
                 if toggle(ui, &mut app.eq_no_clip, "Prevent clipping").changed() {
@@ -2643,6 +2651,56 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
             });
         });
     });
+}
+
+/// The measured-response editor: a GraphicEQ string (Equalizer APO's
+/// `20 -4.0; 25 -3.0; …`, as AutoEq and Wavelet write them) pasted in and
+/// applied, with the curve it makes drawn under it. While a curve is
+/// applied the bands above rest — both at once would shape twice over.
+fn eq_curve_editor(app: &mut App, ui: &mut Ui) {
+    ui.label(RichText::new("Response curve (GraphicEQ)").font(theme::semibold(15.0)).color(theme::text()));
+    ui.add_space(4.0);
+    ui.add(egui::TextEdit::multiline(&mut app.eq_curve_draft).desired_rows(3).desired_width(ui.available_width()).hint_text("GraphicEQ: 20 -4.0; 25 -3.0; 31 -2.0; …"));
+    let draft = crate::audio::eq::parse_graphiceq(&app.eq_curve_draft);
+    if !app.eq_curve_draft.trim().is_empty() && draft.is_none() {
+        ui.label(RichText::new("Not a GraphicEQ string: it needs at least two frequency/gain points.").font(theme::regular(12.0)).color(theme::RED));
+    }
+    ui.horizontal(|ui| {
+        if ui.add_enabled(draft.is_some() && app.eq_curve_draft.trim() != app.eq_curve, egui::Button::new("Apply curve")).clicked() {
+            app.eq_curve = app.eq_curve_draft.trim().to_owned();
+            app.set_eq();
+        }
+        if ui.add_enabled(!app.eq_curve.is_empty(), egui::Button::new("Clear curve")).clicked() {
+            app.eq_curve.clear();
+            app.eq_curve_draft.clear();
+            app.set_eq();
+        }
+        if !app.eq_curve.is_empty() {
+            ui.label(RichText::new("curve playing instead of the bands").font(theme::regular(12.0)).color(theme::text_dim()));
+        }
+    });
+    if let Some(points) = draft.or_else(|| crate::audio::eq::parse_graphiceq(&app.eq_curve)) {
+        eq_curve_preview(ui, &points);
+    }
+}
+
+/// The measured curve as a line, ±18 dB over 20 Hz…20 kHz (log).
+fn eq_curve_preview(ui: &mut Ui, points: &[(f32, f32)]) {
+    use crate::audio::eq::{CURVE_FREQS, curve_gains};
+    let gains = curve_gains(points);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 92.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    let mid = rect.center().y;
+    let x_of = |f: f32| rect.left() + rect.width() * (f.ln() - 20f32.ln()) / (20_000f32.ln() - 20f32.ln());
+    let y_of = |db: f32| mid - db.clamp(-18.0, 18.0) / 18.0 * (rect.height() / 2.0 - 4.0);
+    p.line_segment([pos2(rect.left(), mid), pos2(rect.right(), mid)], egui::Stroke::new(1.0, theme::glass(0.18)));
+    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+    let line: Vec<egui::Pos2> = CURVE_FREQS.iter().zip(gains).map(|(f, g)| pos2(x_of(*f), y_of(g))).collect();
+    p.add(egui::Shape::line(line, egui::Stroke::new(2.0, theme::with_alpha(accent, 0.8))));
+    for (f, label) in [(20.0, "20"), (1000.0, "1k"), (20_000.0, "20k")] {
+        let x = x_of(f).clamp(rect.left() + 8.0, rect.right() - 8.0);
+        p.text(pos2(x, rect.bottom() - 2.0), Align2::CENTER_TOP, label, theme::regular(11.0), theme::text_dim());
+    }
 }
 
 /// The equalizer's bands as vertical sliders, over the curve they make together.

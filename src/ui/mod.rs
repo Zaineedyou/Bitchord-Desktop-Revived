@@ -910,6 +910,10 @@ pub struct App {
     eq_on: bool,
     eq_gains: crate::audio::eq::Gains,
     eq_no_clip: bool,
+    /// A measured GraphicEQ response applied instead of the bands (empty
+    /// for the bands); the draft is what the editor field shows.
+    eq_curve: String,
+    eq_curve_draft: String,
     /// Playback speed: whether it's on (saved, and it puts a button in the player bar),
     /// and the speed (not saved: 1× each launch).
     tempo_on: bool,
@@ -1559,6 +1563,8 @@ impl App {
             eq_on: get("eq").is_some_and(|v| v == "1"),
             eq_gains: get("eq_gains").and_then(|v| parse_gains(&v)).unwrap_or_default(),
             eq_no_clip: get("eq_no_clip").is_none_or(|v| v == "1"),
+            eq_curve: get("eq_curve").unwrap_or_default(),
+            eq_curve_draft: String::new(),
             tempo_on: get("tempo").is_some_and(|v| v == "1"),
             speed: 1.0,
             keep_pitch: get("keep_pitch").is_none_or(|v| v == "1"),
@@ -1735,6 +1741,7 @@ impl App {
         app.set_transition();
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
+        app.eq_curve_draft = app.eq_curve.clone();
         // The saved repeat goes out now, not on the first frame: a widget can ask as soon
         // as the name appears.
         if let Some(m) = &mut app.media {
@@ -3066,6 +3073,7 @@ impl eframe::App for App {
         storage.set_string("eq", b(self.eq_on));
         storage.set_string("eq_gains", self.eq_gains.map(|g| g.to_string()).join(","));
         storage.set_string("eq_no_clip", b(self.eq_no_clip));
+        storage.set_string("eq_curve", &self.eq_curve);
         storage.set_string("tempo", b(self.tempo_on));
         storage.set_string("keep_pitch", b(self.keep_pitch));
         storage.set_string("show_roman", b(self.show_roman));

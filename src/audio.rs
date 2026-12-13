@@ -187,6 +187,8 @@ pub struct AudioStatus {
     skip_silence: AtomicBool,
     /// The equalizer's settings, applied to everything on its way to the device.
     eq: Arc<eq::EqParams>,
+    /// The measured-response curve's settings, after the band equalizer.
+    curve: Arc<eq::CurveParams>,
     /// Playback speed, applied to each song as it plays.
     speed: Arc<tempo::Speed>,
     /// DJ-style handoff rather than a straight-line crossfade (see `Ramp`).
@@ -926,6 +928,13 @@ impl AudioHandle {
     /// curve's highest boost, leaving room for it in loud songs.
     pub fn set_eq(&self, on: bool, gains: &eq::Gains, no_clip: bool) {
         self.status.eq.set(on, gains, no_clip);
+    }
+
+    /// The measured GraphicEQ curve, sampled onto the curve cascade.
+    /// No curve (or switched off) leaves it silent and out of the way.
+    pub fn set_curve(&self, on: bool, points: Option<&[(f32, f32)]>, no_clip: bool) {
+        let gains = eq::curve_gains(points.unwrap_or(&[]));
+        self.status.curve.set(on && points.is_some(), &gains, no_clip);
     }
 
     /// Takes effect at once.
@@ -1823,6 +1832,8 @@ struct Bridge {
     n: u64,
     /// The equalizer, shaping every sample on its way to the device.
     eq: eq::Eq,
+    /// The measured-response curve, after the band equalizer.
+    curve: eq::CurveEq,
     /// Last, after the volume, so it only acts on what would really clip.
     limiter: limiter::Limiter,
     /// The visualizer's tap: everything this bridge hands the device, analysed for drawing.
@@ -1836,10 +1847,11 @@ impl Bridge {
         let channels = rodio::Source::channels(&source).get();
         let rate = rodio::Source::sample_rate(&source).get();
         let eq = eq::Eq::new(status.eq.clone(), rate, channels);
+        let curve = eq::CurveEq::new(status.curve.clone(), rate, channels);
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
         let mut tap = status.spectrum.attach();
         tap.format(rate, channels);
-        Self { inner: Some(source), slot, channels, n: 0, eq, limiter, tap }
+        Self { inner: Some(source), slot, channels, n: 0, eq, curve, limiter, tap }
     }
 }
 
@@ -1849,7 +1861,7 @@ impl Iterator for Bridge {
         let channel = (self.n % self.channels.max(1) as u64) as usize;
         self.n += 1;
         let s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
-        let out = self.limiter.process(self.eq.process(s, channel), channel);
+        let out = self.limiter.process(self.curve.process(self.eq.process(s, channel), channel), channel);
         // Unheard, the tap costs one atomic load a frame; heard, it is what the visualizer
         // draws, mixed and at the listener's own volume.
         if channel == 0 {

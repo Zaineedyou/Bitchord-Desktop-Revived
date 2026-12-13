@@ -526,6 +526,222 @@ impl Eq {
     }
 }
 
+/// Band centres of the measured-response curve, a third of an octave apart
+/// from 20 Hz to 20 kHz: fine enough to follow a headphone correction
+/// curve, coarse enough that a cascade of peaking filters can reach it.
+pub const CURVE_FREQS: [f32; 31] = [
+    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0,
+    2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
+];
+
+pub type CurveGains = [f32; 31];
+
+/// A GraphicEQ string (Equalizer APO's `20 -5.5; 25 -4.0; …`, with or
+/// without the `GraphicEQ:` prefix and units) as frequency/gain points,
+/// sorted by frequency. Needs at least two usable points.
+pub fn parse_graphiceq(s: &str) -> Option<Vec<(f32, f32)>> {
+    let body = s.trim();
+    let body = ["GraphicEQ:", "graphiceq:"].iter().find_map(|p| body.strip_prefix(p)).unwrap_or(body);
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    for part in body.split(';') {
+        let part = part.trim().replace(':', " ");
+        if part.is_empty() {
+            continue;
+        }
+        let mut it = part.split_whitespace();
+        let freq: f32 = it.next()?.trim_end_matches(['H', 'h', 'z', 'Z']).parse().ok()?;
+        let gain: f32 = it.next()?.trim_end_matches(['d', 'D', 'b', 'B']).parse().ok()?;
+        if !freq.is_finite() || !(10.0..=22_050.0).contains(&freq) || !gain.is_finite() || gain.abs() > 48.0 {
+            return None;
+        }
+        points.push((freq, gain));
+    }
+    if points.len() < 2 {
+        return None;
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(points)
+}
+
+/// The curve sampled at [`CURVE_FREQS`], interpolated on a log frequency
+/// axis and held at the end points past either end.
+pub fn curve_gains(points: &[(f32, f32)]) -> CurveGains {
+    let mut out = [0.0; 31];
+    for (i, &f) in CURVE_FREQS.iter().enumerate() {
+        let db = match points.binary_search_by(|p| p.0.total_cmp(&f)) {
+            Ok(j) => points[j].1,
+            Err(0) => points.first().map_or(0.0, |p| p.1),
+            Err(j) if j >= points.len() => points.last().map_or(0.0, |p| p.1),
+            Err(j) => {
+                let (f1, g1) = points[j - 1];
+                let (f2, g2) = points[j];
+                let t = (f.ln() - f1.ln()) / (f2.ln() - f1.ln());
+                g1 + (g2 - g1) * t
+            }
+        };
+        out[i] = db.clamp(-18.0, 18.0);
+    }
+    out
+}
+
+/// One band of the curve cascade, about a third of an octave wide: much
+/// narrower than the slider bands, so neighbours only hand each other
+/// part of their gain (and the summed curve overshoots a little, which
+/// the preamp in [`CurveParams::set`] leaves room for).
+fn design_curve(i: usize, db: f32, rate: f64) -> Coefs {
+    let f = CURVE_FREQS[i] as f64;
+    if f >= rate * 0.45 || db == 0.0 {
+        return IDENTITY;
+    }
+    let a = 10f64.powf(db as f64 / 40.0);
+    let w0 = 2.0 * PI * f / rate;
+    let (sin, cos) = w0.sin_cos();
+    let q = 4.0;
+    let alpha = sin * ((2.0 * q).recip().asinh() * w0 / sin).sinh();
+    let a0 = 1.0 + alpha / a;
+    Coefs { b0: (1.0 + alpha * a) / a0, b1: -2.0 * cos / a0, b2: (1.0 - alpha * a) / a0, a1: -2.0 * cos / a0, a2: (1.0 - alpha / a) / a0 }
+}
+
+/// What the UI wants for the measured curve, read by the device's thread.
+#[derive(Default)]
+pub struct CurveParams {
+    on: AtomicBool,
+    gains: [AtomicU32; 31],
+    pre: AtomicU32,
+    version: AtomicU32,
+}
+
+impl CurveParams {
+    pub fn set(&self, on: bool, gains: &CurveGains, no_clip: bool) {
+        self.on.store(on, Ordering::Relaxed);
+        for (a, g) in self.gains.iter().zip(gains) {
+            a.store(g.to_bits(), Ordering::Relaxed);
+        }
+        // Neighbours spill into each other, so the summed curve peaks past
+        // the largest sampled gain: leave room for that, not just for it.
+        let peak = gains.iter().copied().fold(f32::MIN, f32::max).max(0.0);
+        let pre = if on && no_clip { -(peak * 1.3 + 0.3) } else { 0.0 };
+        self.pre.store(pre.to_bits(), Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    fn read(&self) -> (bool, CurveGains, f32, u32) {
+        let version = self.version.load(Ordering::Acquire);
+        (
+            self.on.load(Ordering::Relaxed),
+            std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed))),
+            f32::from_bits(self.pre.load(Ordering::Relaxed)),
+            version,
+        )
+    }
+}
+
+/// The measured-response equalizer itself, owned by the device's stream:
+/// the cascade of [`CURVE_FREQS`] bands, gliding to new settings the same
+/// way the slider equalizer does. Inactive (no curve, or switched off) it
+/// hands samples through untouched.
+pub struct CurveEq {
+    params: Arc<CurveParams>,
+    rate: f64,
+    block: u32,
+    seen: u32,
+    gains: CurveGains,
+    target: CurveGains,
+    target_pre: f32,
+    pre_gain: f64,
+    pre_factor: f64,
+    coefs: [Coefs; 31],
+    state: Vec<[[f64; 2]; 31]>,
+    frame: u32,
+    active: bool,
+}
+
+impl CurveEq {
+    pub fn new(params: Arc<CurveParams>, rate: u32, channels: u16) -> Self {
+        let (on, target, pre, seen) = params.read();
+        let mut eq = Self {
+            params,
+            rate: rate.max(1) as f64,
+            block: (rate as f64 / BLOCKS_PER_SEC).round().max(1.0) as u32,
+            seen,
+            gains: target,
+            target,
+            target_pre: pre,
+            pre_gain: 10f64.powf(pre as f64 / 20.0),
+            pre_factor: 10f64.powf(pre as f64 / 20.0),
+            coefs: [IDENTITY; 31],
+            state: vec![[[0.0; 2]; 31]; channels.max(1) as usize],
+            frame: 0,
+            active: on && (target.iter().any(|g| *g != 0.0) || pre != 0.0),
+        };
+        eq.coefs = std::array::from_fn(|i| design_curve(i, eq.gains[i], eq.rate));
+        eq
+    }
+
+    fn update(&mut self) {
+        let version = self.params.version.load(Ordering::Acquire);
+        if version != self.seen {
+            self.seen = version;
+            let (on, target, pre, _) = self.params.read();
+            self.target = target;
+            self.target_pre = pre;
+            self.pre_factor = 10f64.powf(pre as f64 / 20.0);
+            self.active = on && (target.iter().any(|g| *g != 0.0) || pre != 0.0);
+        }
+        if !self.active && self.gains.iter().all(|g| *g == 0.0) {
+            return;
+        }
+        for i in 0..31 {
+            let d = self.target[i] - self.gains[i];
+            if d != 0.0 {
+                let step = d.clamp(-MOVE_DB, MOVE_DB);
+                self.gains[i] += step;
+                if (self.target[i] - self.gains[i]).abs() < 1e-6 {
+                    self.gains[i] = self.target[i];
+                }
+                self.coefs[i] = design_curve(i, self.gains[i], self.rate);
+            }
+        }
+        self.pre_gain += (self.pre_factor - self.pre_gain) * 0.01;
+        if self.gains == self.target && self.target_pre == 0.0 && (self.pre_factor - self.pre_gain).abs() < 1e-4 {
+            self.pre_gain = self.pre_factor;
+            if self.target.iter().all(|g| *g == 0.0) {
+                self.active = false;
+                self.state.iter_mut().for_each(|c| *c = [[0.0; 2]; 31]);
+            }
+        }
+    }
+
+    pub fn process(&mut self, s: f32, channel: usize) -> f32 {
+        if channel == 0 {
+            if self.frame.is_multiple_of(self.block) {
+                self.update();
+            }
+            self.frame = self.frame.wrapping_add(1);
+        }
+        if !self.active {
+            return s;
+        }
+        let Some(state) = self.state.get_mut(channel) else { return s };
+        let mut x = s as f64 * self.pre_gain;
+        for ((c, d), g) in self.coefs.iter().zip(state.iter_mut()).zip(&self.gains) {
+            if *g == 0.0 && d[0] == 0.0 && d[1] == 0.0 {
+                continue;
+            }
+            let y = c.b0 * x + d[0];
+            d[0] = c.b1 * x - c.a1 * y + d[1];
+            d[1] = c.b2 * x - c.a2 * y;
+            x = y;
+        }
+        let y = x as f32;
+        if !y.is_finite() {
+            *state = [[0.0; 2]; 31];
+            return 0.0;
+        }
+        y
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,5 +956,26 @@ mod tests {
             e.process((k as f32 * 0.05).sin(), 0);
             assert_eq!(e.process(0.0, 1), 0.0, "{k}");
         }
+    }
+
+    #[test]
+    fn graphiceq_strings_parse_and_sample() {
+        let points = parse_graphiceq("GraphicEQ: 20 -6; 100Hz -2.0dB; 1000 -1; 20000 3").expect("points");
+        assert_eq!(points, [(20.0, -6.0), (100.0, -2.0), (1000.0, -1.0), (20000.0, 3.0)]);
+        assert!(parse_graphiceq("").is_none());
+        assert!(parse_graphiceq("100 -2").is_none(), "one point makes no curve");
+        assert!(parse_graphiceq("100 -2; lots -9").is_none());
+        let gains = curve_gains(&points);
+        assert_eq!(gains[0], -6.0, "held at the first point");
+        assert_eq!(gains[30], 3.0, "held at the last");
+        // Halfway (in log frequency) between 100 and 1000 Hz sits near 315 Hz: about -1.5.
+        let at315 = gains[12];
+        assert!(at315 > -2.0 && at315 < -1.0, "315 Hz interpolates: {at315}");
+        let p = Arc::new(CurveParams::default());
+        p.set(true, &gains, true);
+        let mut e = CurveEq::new(p, 48_000, 1);
+        assert!(e.active);
+        let y = e.process(0.25, 0);
+        assert!(y.is_finite() && y != 0.0);
     }
 }

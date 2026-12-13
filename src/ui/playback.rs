@@ -951,7 +951,11 @@ impl App {
     }
 
     pub(crate) fn set_eq(&self) {
-        self.audio.set_eq(self.eq_on, &self.eq_gains, self.eq_no_clip);
+        // A measured curve replaces the bands while it's there: both in
+        // series would apply a correction twice.
+        let curve = crate::audio::eq::parse_graphiceq(&self.eq_curve);
+        self.audio.set_eq(self.eq_on && curve.is_none(), &self.eq_gains, self.eq_no_clip);
+        self.audio.set_curve(self.eq_on, curve.as_deref(), self.eq_no_clip);
     }
 
     /// `t` is explicit while those are hidden: it won't play, and the toast says why.
