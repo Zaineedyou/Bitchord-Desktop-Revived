@@ -138,7 +138,7 @@ fn fit(sliders: &Gains, rate: f64) -> Gains {
                 }
             }
         }
-        let x = solve(a, b, n);
+        let x = solve(&mut a, &mut b, n);
         for m in 0..n {
             out[m] = x[m].clamp(-CAP, CAP) as f32;
             // Cuts are boosts mirrored, so the shape only depends on how big the gain is.
@@ -149,7 +149,7 @@ fn fit(sliders: &Gains, rate: f64) -> Gains {
 }
 
 /// `a x = b` for the first `n` rows, by elimination with partial pivoting.
-fn solve(mut a: [[f64; 10]; 10], mut b: [f64; 10], n: usize) -> [f64; 10] {
+fn solve<const N: usize>(a: &mut [[f64; N]; N], b: &mut [f64; N], n: usize) -> [f64; N] {
     for c in 0..n {
         let p = (c..n).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs())).unwrap_or(c);
         a.swap(c, p);
@@ -163,7 +163,7 @@ fn solve(mut a: [[f64; 10]; 10], mut b: [f64; 10], n: usize) -> [f64; 10] {
             b[r] -= k * b[c];
         }
     }
-    let mut x = [0.0; 10];
+    let mut x = [0.0; N];
     for c in (0..n).rev() {
         x[c] = (b[c] - (c + 1..n).map(|j| a[c][j] * x[j]).sum::<f64>()) / a[c][c];
     }
@@ -526,15 +526,27 @@ impl Eq {
     }
 }
 
-/// Band centres of the measured-response curve, a third of an octave apart
-/// from 20 Hz to 20 kHz: fine enough to follow a headphone correction
-/// curve, coarse enough that a cascade of peaking filters can reach it.
-pub const CURVE_FREQS: [f32; 31] = [
-    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0,
-    2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
-];
+/// Band centres of the measured-response curve: 61 bands, a sixth of an
+/// octave apart from 20 Hz to 20 kHz. With the gains fitted to the curve
+/// (see `fit_curve`) this follows an AutoEq correction to about 0.3 dB
+/// everywhere, and a -9 dB notch a twelfth of an octave wide to 1.5 dB.
+pub const CURVE_BANDS: usize = 61;
+const CURVE_LOW: f64 = 20.0;
+const CURVE_HIGH: f64 = 20_000.0;
 
-pub type CurveGains = [f32; 31];
+/// The centre of curve band `i`, in Hz, evenly spaced on a log axis.
+pub fn curve_freq(i: usize) -> f64 {
+    CURVE_LOW * (CURVE_HIGH / CURVE_LOW).powf(i as f64 / (CURVE_BANDS - 1) as f64)
+}
+
+/// How many curve bands this rate holds: a band at or above 0.45 × the rate
+/// would go unstable, as for the slider bands.
+fn curve_bands_at(rate: f64) -> usize {
+    (0..CURVE_BANDS).filter(|i| curve_freq(*i) < rate * 0.45).count()
+}
+
+/// dB at each curve band's centre — the target, not the per-band gains.
+pub type CurveGains = [f32; CURVE_BANDS];
 
 /// A GraphicEQ string (Equalizer APO's `20 -5.5; 25 -4.0; …`, with or
 /// without the `GraphicEQ:` prefix and units) as frequency/gain points,
@@ -563,11 +575,12 @@ pub fn parse_graphiceq(s: &str) -> Option<Vec<(f32, f32)>> {
     Some(points)
 }
 
-/// The curve sampled at [`CURVE_FREQS`], interpolated on a log frequency
+/// The curve sampled at the band centres, interpolated on a log frequency
 /// axis and held at the end points past either end.
 pub fn curve_gains(points: &[(f32, f32)]) -> CurveGains {
-    let mut out = [0.0; 31];
-    for (i, &f) in CURVE_FREQS.iter().enumerate() {
+    let mut out = [0.0; CURVE_BANDS];
+    for (i, sample) in out.iter_mut().enumerate() {
+        let f = curve_freq(i) as f32;
         let db = match points.binary_search_by(|p| p.0.total_cmp(&f)) {
             Ok(j) => points[j].1,
             Err(0) => points.first().map_or(0.0, |p| p.1),
@@ -579,17 +592,16 @@ pub fn curve_gains(points: &[(f32, f32)]) -> CurveGains {
                 g1 + (g2 - g1) * t
             }
         };
-        out[i] = db.clamp(-18.0, 18.0);
+        *sample = db.clamp(-18.0, 18.0);
     }
     out
 }
 
-/// One band of the curve cascade, about a third of an octave wide: much
-/// narrower than the slider bands, so neighbours only hand each other
-/// part of their gain (and the summed curve overshoots a little, which
-/// the preamp in [`CurveParams::set`] leaves room for).
+/// One band of the curve cascade: a peaking filter about a third of an
+/// octave wide (Q 4). Narrower than the slider bands, so neighbours only
+/// hand each other part of their gain, which `fit_curve` makes up for.
 fn design_curve(i: usize, db: f32, rate: f64) -> Coefs {
-    let f = CURVE_FREQS[i] as f64;
+    let f = curve_freq(i);
     if f >= rate * 0.45 || db == 0.0 {
         return IDENTITY;
     }
@@ -602,31 +614,178 @@ fn design_curve(i: usize, db: f32, rate: f64) -> Coefs {
     Coefs { b0: (1.0 + alpha * a) / a0, b1: -2.0 * cos / a0, b2: (1.0 - alpha * a) / a0, a1: -2.0 * cos / a0, a2: (1.0 - alpha / a) / a0 }
 }
 
+/// Where the fit is checked: the band span in 384 log-spaced steps.
+const CURVE_FIT_GRID: usize = 384;
+const CURVE_FIT_ITERS: usize = 4;
+
+/// The curve's dB at `f`, read off the sampled band centres.
+fn target_db(targets: &CurveGains, f: f64) -> f64 {
+    let span = (CURVE_HIGH / CURVE_LOW).ln();
+    let pos = ((f.ln() - CURVE_LOW.ln()) / span * (CURVE_BANDS - 1) as f64).clamp(0.0, (CURVE_BANDS - 1) as f64);
+    let i = pos.floor() as usize;
+    let j = (i + 1).min(CURVE_BANDS - 1);
+    targets[i] as f64 + (targets[j] - targets[i]) as f64 * (pos - i as f64)
+}
+
+/// The level to take off the fitted cascade so its own peak stays under
+/// full scale: the sweep `headroom_db` does for the slider bands, here over
+/// the fitted response (which is what will really play).
+fn curve_headroom(gains: &CurveGains, rate: f64) -> f32 {
+    let n = curve_bands_at(rate);
+    if n == 0 {
+        return 0.0;
+    }
+    let coefs: Vec<Coefs> = (0..n).map(|i| design_curve(i, gains[i], rate)).collect();
+    const STEPS: usize = 240;
+    let peak = (0..=STEPS)
+        .map(|k| {
+            let f = CURVE_LOW * (CURVE_HIGH / CURVE_LOW).powf(k as f64 / STEPS as f64);
+            let phi = phi(f, rate);
+            10.0 * coefs.iter().map(|c| c.power(phi)).product::<f64>().log10()
+        })
+        .fold(0.0f64, f64::max);
+    if peak > 0.0 { -(peak + 0.1) as f32 } else { 0.0 }
+}
+
+/// The gain each curve band gets. Neighbours spill into each other, so a
+/// band set to the curve's value at its centre leaves the sum about twice
+/// the curve on its slopes (a Polaris correction came out 6 dB too deep at
+/// 200 Hz). Instead the gains are fitted so the summed response meets the
+/// curve along the whole axis: Gauss-Newton, over four rounds, with each
+/// band's slope measured at its current gain.
+fn fit_curve(targets: &CurveGains, rate: f64) -> CurveGains {
+    /// The step the bands' slopes are measured over.
+    const H: f32 = 0.3;
+    /// Keeps the solve away from singular (flat, all-zero) targets.
+    const DAMP: f64 = 1e-4;
+    /// A band never needs more than this: 24 dB mirrors the slider cap.
+    const CAP: f32 = 24.0;
+    let n = curve_bands_at(rate);
+    if n == 0 || targets.iter().all(|t| *t == 0.0) {
+        return [0.0; CURVE_BANDS];
+    }
+    let mut phis = [0.0; CURVE_FIT_GRID];
+    let mut want = [0.0; CURVE_FIT_GRID];
+    for k in 0..CURVE_FIT_GRID {
+        let f = CURVE_LOW * (CURVE_HIGH / CURVE_LOW).powf(k as f64 / (CURVE_FIT_GRID - 1) as f64);
+        phis[k] = phi(f, rate);
+        want[k] = target_db(targets, f);
+    }
+    let mut gains = [0.0f32; CURVE_BANDS];
+    for _ in 0..CURVE_FIT_ITERS {
+        // What the cascade still misses, at every point of the grid.
+        let mut resid = want;
+        for m in 0..n {
+            let c = design_curve(m, gains[m], rate);
+            for (k, r) in resid.iter_mut().enumerate() {
+                *r -= 10.0 * c.power(phis[k]).log10();
+            }
+        }
+        let plus: [Coefs; CURVE_BANDS] = std::array::from_fn(|m| design_curve(m, gains[m] + H, rate));
+        let minus: [Coefs; CURVE_BANDS] = std::array::from_fn(|m| design_curve(m, gains[m] - H, rate));
+        // The normal equations of the least-squares step, BᵀB x = Bᵀr,
+        // B being each band's dB effect per dB of its own gain.
+        let mut a = [[0.0; CURVE_BANDS]; CURVE_BANDS];
+        let mut b = [0.0; CURVE_BANDS];
+        for (k, r) in resid.iter().enumerate() {
+            let mut slope = [0.0; CURVE_BANDS];
+            for m in 0..n {
+                slope[m] = 10.0 * (plus[m].power(phis[k]).log10() - minus[m].power(phis[k]).log10()) / (2.0 * H as f64);
+            }
+            for m in 0..n {
+                b[m] += slope[m] * *r;
+                for j in 0..=m {
+                    a[m][j] += slope[m] * slope[j];
+                }
+            }
+        }
+        for m in 0..n {
+            a[m][m] += DAMP;
+            for j in 0..m {
+                a[j][m] = a[m][j];
+            }
+        }
+        let step = solve(&mut a, &mut b, n);
+        for m in 0..n {
+            gains[m] = (gains[m] as f64 + step[m]).clamp(-CAP as f64, CAP as f64) as f32;
+        }
+    }
+    gains
+}
+
 /// What the UI wants for the measured curve, read by the device's thread.
-#[derive(Default)]
 pub struct CurveParams {
     on: AtomicBool,
-    gains: [AtomicU32; 31],
+    /// The curve's dB at the band centres: what the fit targets, and the
+    /// same whatever the device's rate. `set` fits it into `gains` below.
+    targets: [AtomicU32; CURVE_BANDS],
+    /// The per-band gains `fit_curve` made of `targets` at `fit_rate`.
+    gains: [AtomicU32; CURVE_BANDS],
     pre: AtomicU32,
+    no_clip: AtomicBool,
+    /// The device's sample rate, written when it opens; the curve is
+    /// fitted at it, as the slider bands' fit is.
+    rate: AtomicU32,
+    fit_rate: AtomicU32,
     version: AtomicU32,
 }
 
+impl Default for CurveParams {
+    fn default() -> Self {
+        Self {
+            on: AtomicBool::new(false),
+            targets: std::array::from_fn(|_| AtomicU32::new(0)),
+            gains: std::array::from_fn(|_| AtomicU32::new(0)),
+            pre: AtomicU32::new(0),
+            no_clip: AtomicBool::new(false),
+            rate: AtomicU32::new(0),
+            fit_rate: AtomicU32::new(0),
+            version: AtomicU32::new(0),
+        }
+    }
+}
+
 impl CurveParams {
-    pub fn set(&self, on: bool, gains: &CurveGains, no_clip: bool) {
+    pub fn set(&self, on: bool, targets: &CurveGains, no_clip: bool) {
         self.on.store(on, Ordering::Relaxed);
-        for (a, g) in self.gains.iter().zip(gains) {
+        self.no_clip.store(no_clip, Ordering::Relaxed);
+        for (a, t) in self.targets.iter().zip(targets) {
+            a.store(t.to_bits(), Ordering::Relaxed);
+        }
+        // 48 kHz stands in until a device opens and says otherwise, as it
+        // does for the slider bands; a device at another rate fits again
+        // (see `CurveParams::settled`).
+        let rate = match self.rate.load(Ordering::Relaxed) {
+            0 => 48_000.0,
+            r => r as f64,
+        };
+        let gains = fit_curve(targets, rate);
+        let pre = if on && no_clip { curve_headroom(&gains, rate) } else { 0.0 };
+        for (a, g) in self.gains.iter().zip(&gains) {
             a.store(g.to_bits(), Ordering::Relaxed);
         }
-        // Neighbours spill into each other, so the summed curve peaks past
-        // the largest sampled gain: leave room for that, not just for it.
-        let peak = gains.iter().copied().fold(f32::MIN, f32::max).max(0.0);
-        let pre = if on && no_clip { -(peak * 1.3 + 0.3) } else { 0.0 };
         self.pre.store(pre.to_bits(), Ordering::Relaxed);
+        self.fit_rate.store(rate as u32, Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Release);
     }
 
-    fn read(&self) -> (bool, CurveGains, f32, u32) {
+    /// The settings fitted at `rate`: normally what `set` posted, but if
+    /// that was fitted at another rate (set before a device opened, or a
+    /// swap to one at another rate) the targets are fitted here once.
+    fn settled(&self, rate: f64) -> (bool, CurveGains, f32, u32) {
         let version = self.version.load(Ordering::Acquire);
+        if self.fit_rate.load(Ordering::Relaxed) as f64 != rate {
+            let targets: CurveGains = std::array::from_fn(|i| f32::from_bits(self.targets[i].load(Ordering::Relaxed)));
+            let gains = fit_curve(&targets, rate);
+            let on = self.on.load(Ordering::Relaxed);
+            let pre = if on && self.no_clip.load(Ordering::Relaxed) { curve_headroom(&gains, rate) } else { 0.0 };
+            for (a, g) in self.gains.iter().zip(&gains) {
+                a.store(g.to_bits(), Ordering::Relaxed);
+            }
+            self.pre.store(pre.to_bits(), Ordering::Relaxed);
+            self.fit_rate.store(rate as u32, Ordering::Relaxed);
+            return (on, gains, pre, version);
+        }
         (
             self.on.load(Ordering::Relaxed),
             std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed))),
@@ -637,7 +796,7 @@ impl CurveParams {
 }
 
 /// The measured-response equalizer itself, owned by the device's stream:
-/// the cascade of [`CURVE_FREQS`] bands, gliding to new settings the same
+/// the cascade of [`CURVE_BANDS`] bands, gliding to new settings the same
 /// way the slider equalizer does. Inactive (no curve, or switched off) it
 /// hands samples through untouched.
 pub struct CurveEq {
@@ -650,18 +809,20 @@ pub struct CurveEq {
     target_pre: f32,
     pre_gain: f64,
     pre_factor: f64,
-    coefs: [Coefs; 31],
-    state: Vec<[[f64; 2]; 31]>,
+    coefs: [Coefs; CURVE_BANDS],
+    state: Vec<[[f64; 2]; CURVE_BANDS]>,
     frame: u32,
     active: bool,
 }
 
 impl CurveEq {
     pub fn new(params: std::sync::Arc<CurveParams>, rate: u32, channels: u16) -> Self {
-        let (on, target, pre, seen) = params.read();
+        let rate = rate.max(1);
+        params.rate.store(rate, Ordering::Relaxed);
+        let (on, target, pre, seen) = params.settled(rate as f64);
         let mut eq = Self {
             params,
-            rate: rate.max(1) as f64,
+            rate: rate as f64,
             block: (rate as f64 / BLOCKS_PER_SEC).round().max(1.0) as u32,
             seen,
             gains: target,
@@ -669,8 +830,8 @@ impl CurveEq {
             target_pre: pre,
             pre_gain: 10f64.powf(pre as f64 / 20.0),
             pre_factor: 10f64.powf(pre as f64 / 20.0),
-            coefs: [IDENTITY; 31],
-            state: vec![[[0.0; 2]; 31]; channels.max(1) as usize],
+            coefs: [IDENTITY; CURVE_BANDS],
+            state: vec![[[0.0; 2]; CURVE_BANDS]; channels.max(1) as usize],
             frame: 0,
             active: on && (target.iter().any(|g| *g != 0.0) || pre != 0.0),
         };
@@ -682,7 +843,7 @@ impl CurveEq {
         let version = self.params.version.load(Ordering::Acquire);
         if version != self.seen {
             self.seen = version;
-            let (on, target, pre, _) = self.params.read();
+            let (on, target, pre, _) = self.params.settled(self.rate);
             self.target = target;
             self.target_pre = pre;
             self.pre_factor = 10f64.powf(pre as f64 / 20.0);
@@ -691,7 +852,7 @@ impl CurveEq {
         if !self.active && self.gains.iter().all(|g| *g == 0.0) {
             return;
         }
-        for i in 0..31 {
+        for i in 0..CURVE_BANDS {
             let d = self.target[i] - self.gains[i];
             if d != 0.0 {
                 let step = d.clamp(-MOVE_DB, MOVE_DB);
@@ -707,7 +868,7 @@ impl CurveEq {
             self.pre_gain = self.pre_factor;
             if self.target.iter().all(|g| *g == 0.0) {
                 self.active = false;
-                self.state.iter_mut().for_each(|c| *c = [[0.0; 2]; 31]);
+                self.state.iter_mut().for_each(|c| *c = [[0.0; 2]; CURVE_BANDS]);
             }
         }
     }
@@ -735,7 +896,7 @@ impl CurveEq {
         }
         let y = x as f32;
         if !y.is_finite() {
-            *state = [[0.0; 2]; 31];
+            *state = [[0.0; 2]; CURVE_BANDS];
             return 0.0;
         }
         y
@@ -967,9 +1128,9 @@ mod tests {
         assert!(parse_graphiceq("100 -2; lots -9").is_none());
         let gains = curve_gains(&points);
         assert_eq!(gains[0], -6.0, "held at the first point");
-        assert_eq!(gains[30], 3.0, "held at the last");
+        assert_eq!(gains[CURVE_BANDS - 1], 3.0, "held at the last");
         // Halfway (in log frequency) between 100 and 1000 Hz sits near 315 Hz: about -1.5.
-        let at315 = gains[12];
+        let at315 = gains[24];
         assert!(at315 > -2.0 && at315 < -1.0, "315 Hz interpolates: {at315}");
         let p = Arc::new(CurveParams::default());
         p.set(true, &gains, true);
@@ -977,5 +1138,66 @@ mod tests {
         assert!(e.active);
         let y = e.process(0.25, 0);
         assert!(y.is_finite() && y != 0.0);
+    }
+
+    /// What the fitted cascade really makes at `f`, dB.
+    fn fitted_db(gains: &CurveGains, rate: f64, f: f64) -> f64 {
+        let phi = phi(f, rate);
+        let mut power = 1.0;
+        for i in 0..curve_bands_at(rate) {
+            power *= design_curve(i, gains[i], rate).power(phi);
+        }
+        10.0 * power.log10()
+    }
+
+    /// The worst gap between the fitted cascade and its target, up to `top` Hz.
+    fn worst_fit_gap(targets: &CurveGains, rate: f64, top: f64) -> f64 {
+        let gains = fit_curve(targets, rate);
+        let top = top.min(CURVE_HIGH).min(rate * 0.45);
+        (0..=1200)
+            .map(|k| {
+                let f = CURVE_LOW * (top / CURVE_LOW).powf(k as f64 / 1200.0);
+                (fitted_db(&gains, rate, f) - target_db(targets, f)).abs()
+            })
+            .fold(0.0f64, f64::max)
+    }
+
+    #[test]
+    fn the_fitted_curve_meets_its_target() {
+        // A correction shaped like AutoEq's: down through the mids, up at both ends.
+        let mut points = Vec::new();
+        for k in 0..64 {
+            let f = 20.0 * 1000f32.powf(k as f32 / 63.0);
+            let db = -6.0 + 3.0 * ((f / 2500.0).ln() / 2.0).tanh() + if f < 100.0 { 1.5 } else { 0.0 };
+            points.push((f, db));
+        }
+        let targets = curve_gains(&points);
+        // Reading the curve off at each band centre would sum to about twice
+        // the curve on the slopes; fitting keeps it under half a dB.
+        for rate in [44_100.0, 48_000.0, 96_000.0] {
+            let gap = worst_fit_gap(&targets, rate, 16_000.0);
+            assert!(gap < 0.5, "{rate}: {gap} dB off");
+        }
+        // A flat boost is the other side of the same test.
+        let flat = [6.0; CURVE_BANDS];
+        assert!(worst_fit_gap(&flat, 48_000.0, 16_000.0) < 0.3);
+        // A notch sharper than a band is followed too, just less exactly.
+        let mut notched = targets;
+        for (k, g) in notched.iter_mut().enumerate() {
+            let oct = (curve_freq(k) / 4000.0).log2();
+            *g += (-9.0 * (-0.5 * (oct * 12.0f64).powi(2)).exp()) as f32;
+        }
+        assert!(worst_fit_gap(&notched, 48_000.0, 16_000.0) < 1.5);
+    }
+
+    #[test]
+    fn a_curve_set_before_the_device_opens_is_fitted_at_its_rate() {
+        let p = Arc::new(CurveParams::default());
+        let points = parse_graphiceq("GraphicEQ: 20 -6; 1000 -1; 20000 3").expect("points");
+        p.set(true, &curve_gains(&points), true);
+        assert_eq!(p.fit_rate.load(Ordering::Relaxed), 48_000, "no device yet");
+        let e = CurveEq::new(p.clone(), 44_100, 1);
+        assert_eq!(p.fit_rate.load(Ordering::Relaxed), 44_100, "fitted at the device's rate");
+        assert!(e.active && e.gains.iter().any(|g| *g != 0.0));
     }
 }

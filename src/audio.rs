@@ -930,11 +930,12 @@ impl AudioHandle {
         self.status.eq.set(on, gains, no_clip);
     }
 
-    /// The measured GraphicEQ curve, sampled onto the curve cascade.
-    /// No curve (or switched off) leaves it silent and out of the way.
+    /// The measured GraphicEQ curve: sampled at the cascade's 61 band
+    /// centres and fitted into their gains. No curve (or switched off)
+    /// leaves it silent and out of the way.
     pub fn set_curve(&self, on: bool, points: Option<&[(f32, f32)]>, no_clip: bool) {
-        let gains = eq::curve_gains(points.unwrap_or(&[]));
-        self.status.curve.set(on && points.is_some(), &gains, no_clip);
+        let targets = eq::curve_gains(points.unwrap_or(&[]));
+        self.status.curve.set(on && points.is_some(), &targets, no_clip);
     }
 
     /// Takes effect at once.

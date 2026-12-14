@@ -2686,7 +2686,7 @@ fn eq_curve_editor(app: &mut App, ui: &mut Ui) {
 
 /// The measured curve as a line, ±18 dB over 20 Hz…20 kHz (log).
 fn eq_curve_preview(ui: &mut Ui, points: &[(f32, f32)]) {
-    use crate::audio::eq::{CURVE_FREQS, curve_gains};
+    use crate::audio::eq::{CURVE_BANDS, curve_freq, curve_gains};
     let gains = curve_gains(points);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 92.0), Sense::hover());
     let p = ui.painter_at(rect);
@@ -2695,7 +2695,7 @@ fn eq_curve_preview(ui: &mut Ui, points: &[(f32, f32)]) {
     let y_of = |db: f32| mid - db.clamp(-18.0, 18.0) / 18.0 * (rect.height() / 2.0 - 4.0);
     p.line_segment([pos2(rect.left(), mid), pos2(rect.right(), mid)], egui::Stroke::new(1.0, theme::glass(0.18)));
     let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
-    let line: Vec<egui::Pos2> = CURVE_FREQS.iter().zip(gains).map(|(f, g)| pos2(x_of(*f), y_of(g))).collect();
+    let line: Vec<egui::Pos2> = (0..CURVE_BANDS).map(|i| pos2(x_of(curve_freq(i) as f32), y_of(gains[i]))).collect();
     p.add(egui::Shape::line(line, egui::Stroke::new(2.0, theme::with_alpha(accent, 0.8))));
     for (f, label) in [(20.0, "20"), (1000.0, "1k"), (20_000.0, "20k")] {
         let x = x_of(f).clamp(rect.left() + 8.0, rect.right() - 8.0);
