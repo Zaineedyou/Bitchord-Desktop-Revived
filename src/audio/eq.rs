@@ -652,7 +652,8 @@ fn curve_headroom(gains: &CurveGains, rate: f64) -> f32 {
 /// the curve on its slopes (a Polaris correction came out 6 dB too deep at
 /// 200 Hz). Instead the gains are fitted so the summed response meets the
 /// curve along the whole axis: Gauss-Newton, over four rounds, with each
-/// band's slope measured at its current gain.
+/// band's slope measured at its current gain. `the_fitted_curve_meets_its_target`
+/// holds it to that.
 fn fit_curve(targets: &CurveGains, rate: f64) -> CurveGains {
     /// The step the bands' slopes are measured over.
     const H: f32 = 0.3;
